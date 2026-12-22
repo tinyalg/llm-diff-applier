@@ -1,0 +1,74 @@
+{
+  "name": "llm-diff-applier",
+  "displayName": "LLM Diff Applier",
+  "description": "Apply line-number-agnostic LLM diffs from the clipboard and review changes in the VS Code Diff view",
+  "version": "0.1.0",
+  "publisher": "tinyalg",
+  "license": "BSD-3-Clause",
+  "icon": "icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tinyalg/llm-diff-applier.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "diff",
+    "patch",
+    "llm",
+    "ai",
+    "clipboard"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "llmDiff.applyAndReview",
+        "title": "LLM Diff: Apply and Review from Clipboard"
+      },
+      {
+        "command": "llmDiff.discardAll",
+        "title": "Discard All LLM Changes and Close",
+        "icon": "$(discard)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "llmDiff.discardAll",
+          "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "llmDiff.discardAll",
+          "when": "llmDiff.isActiveDiff",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "llmDiff.applyAndReview",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v",
+        "when": "editorTextFocus && !isInDiffEditor"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.4.0"
+  }
+}

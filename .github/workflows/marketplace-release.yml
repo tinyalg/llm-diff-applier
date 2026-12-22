@@ -1,0 +1,110 @@
+name: Publish VS Code Extension
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vsix-verify:
+    name: VSIX Pack and Verify
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Pack extension with vsce
+        run: |
+          mkdir -p /tmp/vsix-pkg
+          npx @vscode/vsce package --out /tmp/vsix-pkg/
+
+      - name: Verify versions and VSIX contents
+        id: verify
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+        run: |
+          python3 scripts/verify_package.py \
+            --archive-dir /tmp/vsix-pkg \
+            --expected-tag "$RELEASE_TAG" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload verified VSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vsix-verified-package
+          path: ${{ steps.verify.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  marketplace-publish:
+    name: Publish to VS Marketplace
+    needs: vsix-verify
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: vscode-marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download verified VSIX artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: vsix-verified-package
+          path: /tmp/vsix-pkg
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install @vscode/vsce
+        run: npm install --prefix /tmp/vsce-cli @vscode/vsce@^4.0.0
+
+      - name: Dry run check (non-release events)
+        if: ${{ github.event_name != 'release' }}
+        run: |
+          shopt -s nullglob
+          archives=(/tmp/vsix-pkg/*.vsix)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 .vsix, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          echo "=== DRY RUN MODE (triggered by ${{ github.event_name }}) ==="
+          unzip -l "${archives[0]}"
+          /tmp/vsce-cli/node_modules/.bin/vsce --version
+          echo "Dry run passed. (OIDC token exchange runs on release publish.)"
+
+      - name: Publish to Visual Studio Marketplace
+        if: ${{ github.event_name == 'release' }}
+        run: |
+          shopt -s nullglob
+          archives=(/tmp/vsix-pkg/*.vsix)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 .vsix, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          /tmp/vsce-cli/node_modules/.bin/vsce publish --oidc --packagePath "${archives[0]}"
