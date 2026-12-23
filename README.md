@@ -1,40 +1,61 @@
 # LLM Diff Applier
 
-Apply line-number-agnostic `diff` blocks from large language models (LLMs), such as ChatGPT, Claude, and Gemini, directly from the clipboard into an unsaved buffer and review every change in the Visual Studio Code (VS Code) Diff view.
+Ask any web-chat LLM (such as ChatGPT, Claude, or Gemini) for only the changes as a `diff`, press one shortcut, and review the result in the Visual Studio Code (VS Code) Diff view.
 
-No API keys, no network requests, and no sidebar clutter—just one keyboard shortcut to bridge web chat interfaces and your editor.
+No waiting for slow full-file rewrites, no hunting for where snippets go, and no API keys or sidebar clutter—just your clipboard and an unsaved buffer.
 
-## Why not `git apply` or standard `patch`?
+![VS Code Diff view showing applied LLM hunks, block revert arrows, and the discard button on the editor title bar](images/diff-review.png)
 
-LLMs are good at quoting surrounding lines, but they often miscount line numbers. Standard patch tools routinely reject LLM-generated diffs for these reasons:
+## Built for "LLM-style" diffs, not strict patches
 
-- Fabricated or missing hunk line numbers (for example, `@@ -42,7 +42,6 @@` or `@@ Section title @@`)
+Asking an LLM for a diff is much faster than regenerating an entire file, but reading raw `+` and `-` lines in a chat window is tedious—and `git apply` or `patch` often rejects the output anyway.
+
+LLMs routinely output loose, unified-style diffs that break strict patch parsers:
+
+- Missing or miscounted hunk headers (such as `@@ clamp @@` or `@@ -42,7 +42,6 @@`)
 - Standalone `...` lines inserted mid-hunk to skip unchanged code
-- Stripped leading spaces on blank context lines when copied from browser chat interfaces
-- Outer Markdown code fences (```` ```diff ```` or ````` ````diff `````) wrapping the output
+- Blank context lines with leading spaces stripped by browser chat UIs
+- Outer Markdown code fences (```` ```diff ````) copied along with the block
 
-**LLM Diff Applier** takes a minimal approach: it ignores `@@` line numbers, matches each hunk by its surrounding lines, and relies on the built-in VS Code Diff view for everything else. No complex patch engine—just a small, predictable tool that works surprisingly well in everyday use.
+**LLM Diff Applier** intentionally accepts these quirks. It ignores `@@` line numbers, locates each change by its surrounding lines, and hands review off to the built-in VS Code Diff view.
 
-## Workflow
+## Quick start
 
-1. Copy a `diff` block from your LLM chat.
-2. Open the file you want to patch in VS Code and select **Command+Option+V** on macOS (**Ctrl+Alt+V** on Windows and Linux), or run **LLM Diff: Apply and Review from Clipboard** from the Command Palette.
+1. Ask your LLM for a diff (for example, add `"Output only the changes as a unified diff with 3 unchanged context lines."`), then copy a `diff` block from your LLM chat like this:
+   ```diff
+   @@ clamp @@
+    export function clamp(value: number, min: number, max: number): number {
+   +    if (min > max) {
+   +        throw new RangeError('min must be <= max');
+   +    }
+        return Math.min(Math.max(value, min), max);
+    }
+   ...
+    export function formatBytes(bytes: number): string {
+        if (bytes < 1024) {
+            return `${bytes} B`;
+        }
+   -    const kb = bytes / 1024;
+   -    return `${kb.toFixed(1)} KB`;
+   +    const kib = bytes / 1024;
+   +    return `${kib.toFixed(2)} KiB`;
+    }
+   ```
+2. Open the target file in VS Code (`example.ts` in the screenshot above) and press **Command+Option+V** on macOS (**Ctrl+Alt+V** on Windows and Linux), or run **LLM Diff: Apply and Review from Clipboard** from the Command Palette.
 3. Review the changes in the side-by-side Diff view:
    - **Left pane:** Read-only snapshot of your file before patching.
    - **Right pane:** Your file with hunks applied as unsaved changes.
 4. Finish your review:
    - Select the built-in **Revert Block** (`→`) arrows in the center margin to reject individual hunks, or edit the file in the right pane.
-   - Select **Command+S** (macOS) or **Ctrl+S** (Windows and Linux) to save and finish. The discard button hides automatically after you save.
+   - Press **Command+S** (macOS) or **Ctrl+S** (Windows and Linux) to save and finish. The discard button hides automatically after you save.
    - Select **Discard All LLM Changes and Close** (`↺`) on the editor title bar to revert all changes if you change your mind before saving.
 
 ## Tips for reliable diffs
 
-Capable coding or reasoning models generally produce the cleanest diffs. Smaller models sometimes paraphrase or re-indent surrounding lines, which can prevent context matching. For more consistent results, include guidance like this in your request:
+Capable coding or reasoning models generally produce the cleanest diffs. Smaller models sometimes paraphrase or re-indent surrounding lines, which can prevent context matching. For more consistent results:
 
 - Ask for a unified `diff` code block with two or three unchanged context lines before and after each edit.
 - Tell the model to copy surrounding lines verbatim without summarizing or changing indentation.
-
-For example, add "Output changes as a unified diff with three unchanged context lines around each edit, keeping context lines exact." to your request.
 
 ## Commands and keyboard shortcuts
 
