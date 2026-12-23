@@ -1,8 +1,8 @@
 {
   "name": "llm-diff-applier",
   "displayName": "LLM Diff Applier",
-  "description": "Apply line-number-agnostic LLM diffs from the clipboard and review changes in the VS Code Diff view",
-  "version": "0.1.0",
+  "description": "Apply diffs from LLM chats in one shortcut and review in the VS Code Diff view—no API keys needed",
+  "version": "0.1.1",
   "publisher": "tinyalg",
   "license": "BSD-3-Clause",
   "icon": "icon.png",
