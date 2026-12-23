@@ -3,6 +3,7 @@
 scripts/**
 src/**
 node_modules/**
+images/**
 .gitignore
 tsconfig.json
 *.tsbuildinfo
