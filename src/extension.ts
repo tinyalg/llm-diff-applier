@@ -53,6 +53,11 @@ interface ReviewSession {
     isSaved: boolean;
 }
 
+interface MatchResult {
+    index: number;
+    ambiguous: boolean;
+}
+
 type LineSimilarityFn = (a: string, b: string) => number;
 
 const ORIGINAL_SCHEME = 'llm-diff-original';
@@ -212,34 +217,48 @@ function findHunkIndex(
     oldLines: string[],
     startFrom: number,
     normalize: (s: string) => string
-): number {
+): MatchResult {
     if (oldLines.length === 0 || oldLines.length > docLines.length) {
-        return -1;
+        return { index: -1, ambiguous: false };
     }
 
     const target = oldLines.map(normalize);
+    const normDoc = docLines.map(normalize);
     const maxStart = docLines.length - target.length;
 
     const matchesAt = (idx: number): boolean => {
         for (let j = 0; j < target.length; j++) {
-            if (normalize(docLines[idx + j]) !== target[j]) {
+            if (normDoc[idx + j] !== target[j]) {
                 return false;
             }
         }
         return true;
     };
 
-    for (let i = Math.max(0, startFrom); i <= maxStart; i++) {
-        if (matchesAt(i)) {
-            return i;
+    const searchRange = (from: number, to: number): MatchResult => {
+        let foundIdx = -1;
+        for (let i = from; i <= to; i++) {
+            if (matchesAt(i)) {
+                if (foundIdx !== -1) {
+                    return { index: -1, ambiguous: true };
+                }
+                foundIdx = i;
+            }
+        }
+        return { index: foundIdx, ambiguous: false };
+    };
+
+    const clampedStart = Math.max(0, startFrom);
+    if (clampedStart <= maxStart) {
+        const forward = searchRange(clampedStart, maxStart);
+        if (forward.index !== -1 || forward.ambiguous) {
+            return forward;
         }
     }
-    for (let i = 0; i < Math.min(startFrom, maxStart + 1); i++) {
-        if (matchesAt(i)) {
-            return i;
-        }
+    if (clampedStart > 0) {
+        return searchRange(0, Math.min(clampedStart - 1, maxStart));
     }
-    return -1;
+    return { index: -1, ambiguous: false };
 }
 
 function collapseWhitespace(s: string): string {
@@ -463,31 +482,41 @@ function applyHunks(
             continue;
         }
 
-        let matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, (s) => s);
-        if (matchIdx === -1) {
-            matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, (s) => s.trimEnd());
-        }
-        if (matchIdx === -1) {
-            matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, (s) => s.trim());
-        }
-        if (matchIdx === -1) {
-            matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, collapseWhitespace);
+        const normalizers: ((s: string) => string)[] = [
+            (s) => s,
+            (s) => s.trimEnd(),
+            (s) => s.trim(),
+            collapseWhitespace
+        ];
+
+        let match: MatchResult = { index: -1, ambiguous: false };
+        let ambiguousReason = '';
+        for (const normalize of normalizers) {
+            match = findHunkIndex(docLines, hunk.oldLines, cursor, normalize);
+            if (match.index !== -1) {
+                break;
+            }
+            if (match.ambiguous) {
+                ambiguousReason = 'ambiguous match';
+                break;
+            }
         }
 
-        let ambiguousSimilarity = false;
-        if (matchIdx === -1 && enableContextSimilarity) {
-            const simMatch = findHunkByContextSimilarity(docLines, hunk.ops, cursor, similarityFn);
-            matchIdx = simMatch.index;
-            ambiguousSimilarity = simMatch.ambiguous;
+        if (match.index === -1 && !match.ambiguous && enableContextSimilarity) {
+            match = findHunkByContextSimilarity(docLines, hunk.ops, cursor, similarityFn);
+            if (match.ambiguous) {
+                ambiguousReason = 'ambiguous similarity match';
+            }
         }
 
-        if (matchIdx === -1) {
+        if (match.index === -1) {
             failedHeaders.push(
-                ambiguousSimilarity ? `${hunk.header} (ambiguous similarity match)` : hunk.header
+                ambiguousReason ? `${hunk.header} (${ambiguousReason})` : hunk.header
             );
             continue;
         }
 
+        const matchIdx = match.index;
         const replacement = buildReplacementLines(docLines, origLineNums, matchIdx, hunk.ops);
         docLines.splice(matchIdx, hunk.oldLines.length, ...replacement.texts);
         origLineNums.splice(matchIdx, hunk.oldLines.length, ...replacement.origNums);
