@@ -8,7 +8,7 @@
  * Workflow:
  * 1. Parse clipboard text into hunks, ignoring @@ line numbers, and locate
  *    each hunk by matching context and deleted (-) lines against the active
- *    file (with whitespace fallback).
+ *    file (with whitespace and optional context-similarity fallback).
  * 2. Store a read-only snapshot of the pre-patch text in memory for the left
  *    pane so earlier unsaved edits stay separate and the diff remains visible
  *    after you save.
@@ -28,8 +28,8 @@ interface DiffOp {
 
 interface Hunk {
     header: string;
+    ops: DiffOp[];
     oldLines: string[];
-    newLines: string[];
 }
 
 interface PatchResult {
@@ -47,8 +47,13 @@ interface ReviewSession {
     isSaved: boolean;
 }
 
+type LineSimilarityFn = (a: string, b: string) => number;
+
 const ORIGINAL_SCHEME = 'llm-diff-original';
 const IGNORED_SCHEMES = new Set([ORIGINAL_SCHEME, 'output', 'debug', 'vscode-terminal', 'walkThrough']);
+const MIN_CONTEXT_LINE_SIMILARITY = 0.55;
+const MIN_CONTEXT_AVG_SIMILARITY = 0.75;
+const MIN_SIMILARITY_SCORE_GAP = 0.08;
 
 /**
  * Strips only the outermost Markdown code fence (such as ```diff ... ```)
@@ -102,19 +107,14 @@ function parseLlmDiff(raw: string): Hunk[] {
         }
         const hasChange = currentOps.some((op) => op.kind === 'del' || op.kind === 'add');
         if (hasChange) {
+            const ops = [...currentOps];
             const oldLines: string[] = [];
-            const newLines: string[] = [];
-            for (const op of currentOps) {
-                if (op.kind === 'ctx') {
+            for (const op of ops) {
+                if (op.kind === 'ctx' || op.kind === 'del') {
                     oldLines.push(op.text);
-                    newLines.push(op.text);
-                } else if (op.kind === 'del') {
-                    oldLines.push(op.text);
-                } else {
-                    newLines.push(op.text);
                 }
             }
-            hunks.push({ header: currentHeader, oldLines, newLines });
+            hunks.push({ header: currentHeader, ops, oldLines });
         }
         currentHeader = null;
         currentOps = [];
@@ -209,7 +209,163 @@ function findHunkIndex(
     return -1;
 }
 
-function applyHunks(originalText: string, eol: string, hunks: Hunk[]): PatchResult {
+function collapseWhitespace(s: string): string {
+    return s.trim().replace(/\s+/g, ' ');
+}
+
+function diceSimilarity(a: string, b: string): number {
+    if (a === b) {
+        return 1;
+    }
+    if (a.length < 2 || b.length < 2) {
+        return 0;
+    }
+    const bigrams = new Map<string, number>();
+    for (let i = 0; i < a.length - 1; i++) {
+        const bg = a.slice(i, i + 2);
+        bigrams.set(bg, (bigrams.get(bg) ?? 0) + 1);
+    }
+    let intersection = 0;
+    for (let i = 0; i < b.length - 1; i++) {
+        const bg = b.slice(i, i + 2);
+        const count = bigrams.get(bg) ?? 0;
+        if (count > 0) {
+            bigrams.set(bg, count - 1);
+            intersection++;
+        }
+    }
+    return (2 * intersection) / (a.length - 1 + (b.length - 1));
+}
+
+function findHunkByContextSimilarity(
+    docLines: string[],
+    ops: DiffOp[],
+    startFrom: number,
+    similarityFn: LineSimilarityFn = diceSimilarity
+): { index: number; ambiguous: boolean } {
+    const oldOps = ops.filter((op) => op.kind !== 'add');
+    if (oldOps.length === 0 || oldOps.length > docLines.length) {
+        return { index: -1, ambiguous: false };
+    }
+
+    const normTargets = oldOps.map((op) => collapseWhitespace(op.text));
+    let delCount = 0;
+    let nonEmptyCtxCount = 0;
+    for (let j = 0; j < oldOps.length; j++) {
+        if (oldOps[j].kind === 'del') {
+            delCount++;
+        } else if (normTargets[j].length > 0) {
+            nonEmptyCtxCount++;
+        }
+    }
+
+    // Require non-empty context lines, and at least 2 for pure insertions.
+    if (nonEmptyCtxCount === 0 || (delCount === 0 && nonEmptyCtxCount < 2)) {
+        return { index: -1, ambiguous: false };
+    }
+
+    const normDoc = docLines.map(collapseWhitespace);
+    const maxStart = docLines.length - oldOps.length;
+
+    const searchRange = (from: number, to: number): { index: number; ambiguous: boolean } => {
+        let bestIdx = -1;
+        let bestScore = -1;
+        let secondBestScore = -1;
+
+        for (let i = from; i <= to; i++) {
+            let ctxScoreSum = 0;
+            let exactNonEmptyCtxCount = 0;
+            let possible = true;
+
+            for (let j = 0; j < oldOps.length; j++) {
+                const docNorm = normDoc[i + j];
+                const targetNorm = normTargets[j];
+
+                if (oldOps[j].kind === 'del') {
+                    if (docNorm !== targetNorm) {
+                        possible = false;
+                        break;
+                    }
+                } else if (targetNorm.length === 0) {
+                    if (docNorm.length !== 0) {
+                        possible = false;
+                        break;
+                    }
+                } else if (docNorm === targetNorm) {
+                    exactNonEmptyCtxCount++;
+                    ctxScoreSum += 1;
+                } else {
+                    const sim = similarityFn(docNorm, targetNorm);
+                    if (sim < MIN_CONTEXT_LINE_SIMILARITY) {
+                        possible = false;
+                        break;
+                    }
+                    ctxScoreSum += sim;
+                }
+            }
+
+            if (!possible) {
+                continue;
+            }
+            if (delCount === 0 && exactNonEmptyCtxCount === 0) {
+                continue;
+            }
+
+            const ctxAvgScore = ctxScoreSum / nonEmptyCtxCount;
+            if (ctxAvgScore > bestScore) {
+                secondBestScore = bestScore;
+                bestScore = ctxAvgScore;
+                bestIdx = i;
+            } else if (ctxAvgScore > secondBestScore) {
+                secondBestScore = ctxAvgScore;
+            }
+        }
+
+        if (bestIdx === -1 || bestScore < MIN_CONTEXT_AVG_SIMILARITY) {
+            return { index: -1, ambiguous: false };
+        }
+        if (secondBestScore >= 0 && bestScore - secondBestScore < MIN_SIMILARITY_SCORE_GAP) {
+            return { index: -1, ambiguous: true };
+        }
+        return { index: bestIdx, ambiguous: false };
+    };
+
+    const clampedStart = Math.max(0, startFrom);
+    if (clampedStart <= maxStart) {
+        const forward = searchRange(clampedStart, maxStart);
+        if (forward.index !== -1 || forward.ambiguous) {
+            return forward;
+        }
+    }
+    if (clampedStart > 0) {
+        return searchRange(0, Math.min(clampedStart - 1, maxStart));
+    }
+    return { index: -1, ambiguous: false };
+}
+
+function buildReplacementLines(docLines: string[], matchIdx: number, ops: DiffOp[]): string[] {
+    const replacement: string[] = [];
+    let oldOffset = 0;
+    for (const op of ops) {
+        if (op.kind === 'ctx') {
+            replacement.push(docLines[matchIdx + oldOffset]);
+            oldOffset++;
+        } else if (op.kind === 'del') {
+            oldOffset++;
+        } else {
+            replacement.push(op.text);
+        }
+    }
+    return replacement;
+}
+
+function applyHunks(
+    originalText: string,
+    eol: string,
+    hunks: Hunk[],
+    enableContextSimilarity: boolean,
+    similarityFn: LineSimilarityFn = diceSimilarity
+): PatchResult {
     const docLines = originalText.split(/\r?\n/);
     let cursor = 0;
     let applied = 0;
@@ -228,14 +384,27 @@ function applyHunks(originalText: string, eol: string, hunks: Hunk[]): PatchResu
         if (matchIdx === -1) {
             matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, (s) => s.trim());
         }
+        if (matchIdx === -1) {
+            matchIdx = findHunkIndex(docLines, hunk.oldLines, cursor, collapseWhitespace);
+        }
+
+        let ambiguousSimilarity = false;
+        if (matchIdx === -1 && enableContextSimilarity) {
+            const simMatch = findHunkByContextSimilarity(docLines, hunk.ops, cursor, similarityFn);
+            matchIdx = simMatch.index;
+            ambiguousSimilarity = simMatch.ambiguous;
+        }
 
         if (matchIdx === -1) {
-            failedHeaders.push(hunk.header);
+            failedHeaders.push(
+                ambiguousSimilarity ? `${hunk.header} (ambiguous similarity match)` : hunk.header
+            );
             continue;
         }
 
-        docLines.splice(matchIdx, hunk.oldLines.length, ...hunk.newLines);
-        cursor = matchIdx + hunk.newLines.length;
+        const replacement = buildReplacementLines(docLines, matchIdx, hunk.ops);
+        docLines.splice(matchIdx, hunk.oldLines.length, ...replacement);
+        cursor = matchIdx + replacement.length;
         applied++;
     }
 
@@ -324,7 +493,10 @@ export function activate(context: vscode.ExtensionContext) {
         const doc = editor.document;
         const originalText = doc.getText();
         const eol = doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-        const result = applyHunks(originalText, eol, hunks);
+        const enableContextSimilarity = vscode.workspace
+            .getConfiguration('llmDiff', doc.uri)
+            .get<boolean>('enableContextSimilarityMatch', true);
+        const result = applyHunks(originalText, eol, hunks, enableContextSimilarity);
 
         if (result.failedHeaders.length > 0) {
             output.appendLine(`[${new Date().toLocaleTimeString()}] Unmatched hunks in ${doc.fileName}:`);
@@ -379,7 +551,7 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
 
-        const title = `${path.basename(doc.fileName)} (LLM Diff: ${result.applied} of ${result.total})`;
+        const title = `${path.basename(doc.fileName)} (LLM Diff: ${result.applied}/${result.total} applied)`;
         await vscode.commands.executeCommand('vscode.diff', originalUri, doc.uri, title);
         updateActiveDiffContext();
 
