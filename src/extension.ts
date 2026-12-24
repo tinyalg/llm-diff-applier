@@ -86,6 +86,30 @@ function stripOuterCodeFence(raw: string): string[] {
     return lines;
 }
 
+function isFileHeaderPair(lines: string[], idx: number, inHunk: boolean): boolean {
+    if (idx + 1 >= lines.length) {
+        return false;
+    }
+    const oldHeader = lines[idx];
+    const newHeader = lines[idx + 1];
+    if (!oldHeader.startsWith('--- ') || !newHeader.startsWith('+++ ')) {
+        return false;
+    }
+    if (!inHunk) {
+        return true;
+    }
+    if (idx + 2 < lines.length && lines[idx + 2].startsWith('@@')) {
+        return true;
+    }
+    const oldPath = oldHeader.slice(4).trim();
+    const newPath = newHeader.slice(4).trim();
+    return (
+        (oldPath.startsWith('a/') && newPath.startsWith('b/')) ||
+        oldPath === '/dev/null' ||
+        newPath === '/dev/null'
+    );
+}
+
 /**
  * Parses unified-style LLM diffs into hunks, ignoring @@ line numbers
  * and splitting on standalone "..." lines that LLMs often insert.
@@ -126,13 +150,16 @@ function parseLlmDiff(raw: string): Hunk[] {
         currentOps = [];
     };
 
-    for (const line of lines) {
-        if (
-            line.startsWith('diff --git ') ||
-            line.startsWith('index ') ||
-            line.startsWith('--- ') ||
-            line.startsWith('+++ ')
-        ) {
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.startsWith('diff --git ')) {
+            flush();
+            continue;
+        }
+
+        if (isFileHeaderPair(lines, i, currentHeader !== null)) {
+            flush();
+            i++;
             continue;
         }
 
