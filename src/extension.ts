@@ -52,11 +52,27 @@ interface LineEdit {
     insertLines: string[];
 }
 
+type MatchKind = 'exact' | 'trimEnd' | 'trim' | 'collapseWhitespace' | 'similarity';
+
+type IndentAdjustmentStatus = 'none' | 'adjusted' | 'unadjusted';
+
+interface IndentTransform {
+    status: IndentAdjustmentStatus;
+    apply: (line: string) => string;
+}
+
+interface FallbackNote {
+    header: string;
+    matchKind: MatchKind;
+    indentStatus: IndentAdjustmentStatus;
+}
+
 interface PatchResult {
     edits: LineEdit[];
     applied: number;
     total: number;
     failedHeaders: string[];
+    fallbackNotes: FallbackNote[];
 }
 
 interface ReviewSession {
@@ -586,11 +602,168 @@ function findHunkByContextSimilarity(
     return { index: -1, ambiguous: false };
 }
 
+function getLeadingWhitespace(s: string): string {
+    const match = s.match(/^[ \t]*/);
+    return match ? match[0] : '';
+}
+
+function getSingleIndentChar(ws: string): string | null {
+    if (ws.length === 0) {
+        return '';
+    }
+    const ch = ws[0];
+    for (let i = 1; i < ws.length; i++) {
+        if (ws[i] !== ch) {
+            return null;
+        }
+    }
+    return ch;
+}
+
+function inferIndentTransform(
+    docLines: string[],
+    matchIdx: number,
+    ops: DiffOp[]
+): IndentTransform {
+    const identity = (line: string): string => line;
+    const nonEmptyAddLines = ops
+        .filter((op) => op.kind === 'add' && op.text.trim().length > 0)
+        .map((op) => op.text);
+    if (nonEmptyAddLines.length === 0) {
+        return { status: 'none', apply: identity };
+    }
+
+    const pairs: { doc: string; diff: string }[] = [];
+    let oldOffset = 0;
+    for (const op of ops) {
+        if (op.kind === 'add') {
+            continue;
+        }
+        const docLine = docLines[matchIdx + oldOffset];
+        oldOffset++;
+        if (docLine.trim().length > 0 && op.text.trim().length > 0) {
+            pairs.push({
+                doc: getLeadingWhitespace(docLine),
+                diff: getLeadingWhitespace(op.text)
+            });
+        }
+    }
+
+    if (pairs.length === 0 || pairs.every((p) => p.doc === p.diff)) {
+        return { status: 'none', apply: identity };
+    }
+
+    // Case 1: Constant indentation prefix added on the document side.
+    if (pairs.every((p) => p.doc.endsWith(p.diff))) {
+        const prefix = pairs[0].doc.slice(0, pairs[0].doc.length - pairs[0].diff.length);
+        if (
+            prefix.length > 0 &&
+            pairs.every((p) => p.doc.slice(0, p.doc.length - p.diff.length) === prefix)
+        ) {
+            return {
+                status: 'adjusted',
+                apply: (line: string) => (line.trim().length === 0 ? line : prefix + line)
+            };
+        }
+    }
+
+    // Case 2: Constant indentation prefix removed on the document side.
+    if (pairs.every((p) => p.diff.endsWith(p.doc))) {
+        const prefix = pairs[0].diff.slice(0, pairs[0].diff.length - pairs[0].doc.length);
+        if (
+            prefix.length > 0 &&
+            pairs.every((p) => p.diff.slice(0, p.diff.length - p.doc.length) === prefix) &&
+            nonEmptyAddLines.every((line) => line.startsWith(prefix))
+        ) {
+            return {
+                status: 'adjusted',
+                apply: (line: string) =>
+                    line.trim().length === 0 ? line : line.slice(prefix.length)
+            };
+        }
+    }
+
+    // Case 3: Consistent single-character indentation scaling (e.g. 2 <-> 4 spaces, tabs <-> spaces).
+    let docChar = '';
+    let diffChar = '';
+    let baseDocLen = 0;
+    let baseDiffLen = 0;
+    let ratioValid = true;
+
+    for (const pair of pairs) {
+        const dChar = getSingleIndentChar(pair.doc);
+        const lChar = getSingleIndentChar(pair.diff);
+        if (dChar === null || lChar === null) {
+            ratioValid = false;
+            break;
+        }
+        if (dChar !== '') {
+            if (docChar === '') {
+                docChar = dChar;
+            } else if (docChar !== dChar) {
+                ratioValid = false;
+                break;
+            }
+        }
+        if (lChar !== '') {
+            if (diffChar === '') {
+                diffChar = lChar;
+            } else if (diffChar !== lChar) {
+                ratioValid = false;
+                break;
+            }
+        }
+
+        if (pair.diff.length === 0 || pair.doc.length === 0) {
+            if (pair.diff.length !== pair.doc.length) {
+                ratioValid = false;
+                break;
+            }
+            continue;
+        }
+
+        if (baseDiffLen === 0) {
+            baseDocLen = pair.doc.length;
+            baseDiffLen = pair.diff.length;
+        } else if (pair.doc.length * baseDiffLen !== baseDocLen * pair.diff.length) {
+            ratioValid = false;
+            break;
+        }
+    }
+
+    if (ratioValid && docChar !== '' && diffChar !== '' && baseDiffLen > 0) {
+        const canScaleAdds = nonEmptyAddLines.every((line) => {
+            const ws = getLeadingWhitespace(line);
+            const ch = getSingleIndentChar(ws);
+            if (ch === null || (ch !== '' && ch !== diffChar)) {
+                return false;
+            }
+            return (ws.length * baseDocLen) % baseDiffLen === 0;
+        });
+        if (canScaleAdds) {
+            return {
+                status: 'adjusted',
+                apply: (line: string) => {
+                    if (line.trim().length === 0) {
+                        return line;
+                    }
+                    const ws = getLeadingWhitespace(line);
+                    const newLen = (ws.length * baseDocLen) / baseDiffLen;
+                    return docChar.repeat(newLen) + line.slice(ws.length);
+                }
+            };
+        }
+    }
+
+    return { status: 'unadjusted', apply: identity };
+}
+
 function buildReplacementLines(
     docLines: string[],
     origLineNums: (number | null)[],
     matchIdx: number,
-    ops: DiffOp[]
+    ops: DiffOp[],
+    adjustAddedLine: (line: string) => string = (line) => line
 ): { texts: string[]; origNums: (number | null)[] } {
     const texts: string[] = [];
     const origNums: (number | null)[] = [];
@@ -603,7 +776,7 @@ function buildReplacementLines(
         } else if (op.kind === 'del') {
             oldOffset++;
         } else {
-            texts.push(op.text);
+            texts.push(adjustAddedLine(op.text));
             origNums.push(null);
         }
     }
@@ -666,6 +839,7 @@ function applyHunks(
     let cursor = 0;
     let applied = 0;
     const failedHeaders: string[] = [];
+    const fallbackNotes: FallbackNote[] = [];
 
     for (const hunk of hunks) {
         if (hunk.oldLines.length === 0) {
@@ -673,18 +847,20 @@ function applyHunks(
             continue;
         }
 
-        const normalizers: ((s: string) => string)[] = [
-            (s) => s,
-            (s) => s.trimEnd(),
-            (s) => s.trim(),
-            collapseWhitespace
+        const normalizers: { kind: MatchKind; fn: (s: string) => string }[] = [
+            { kind: 'exact', fn: (s) => s },
+            { kind: 'trimEnd', fn: (s) => s.trimEnd() },
+            { kind: 'trim', fn: (s) => s.trim() },
+            { kind: 'collapseWhitespace', fn: collapseWhitespace }
         ];
 
         let match: MatchResult = { index: -1, ambiguous: false };
+        let matchKind: MatchKind = 'exact';
         let ambiguousReason = '';
         for (const normalize of normalizers) {
-            match = findHunkIndex(docLines, hunk.oldLines, cursor, normalize);
+            match = findHunkIndex(docLines, hunk.oldLines, cursor, normalize.fn);
             if (match.index !== -1) {
+                matchKind = normalize.kind;
                 break;
             }
             if (match.ambiguous) {
@@ -695,7 +871,9 @@ function applyHunks(
 
         if (match.index === -1 && !match.ambiguous && enableContextSimilarity) {
             match = findHunkByContextSimilarity(docLines, hunk.ops, cursor, similarityFn);
-            if (match.ambiguous) {
+            if (match.index !== -1) {
+                matchKind = 'similarity';
+            } else if (match.ambiguous) {
                 ambiguousReason = 'ambiguous similarity match';
             }
         }
@@ -708,7 +886,24 @@ function applyHunks(
         }
 
         const matchIdx = match.index;
-        const replacement = buildReplacementLines(docLines, origLineNums, matchIdx, hunk.ops);
+        let adjustAddedLine: (line: string) => string = (line) => line;
+        if (matchKind !== 'exact' && matchKind !== 'trimEnd') {
+            const indentTransform = inferIndentTransform(docLines, matchIdx, hunk.ops);
+            adjustAddedLine = indentTransform.apply;
+            fallbackNotes.push({
+                header: hunk.header,
+                matchKind,
+                indentStatus: indentTransform.status
+            });
+        }
+
+        const replacement = buildReplacementLines(
+            docLines,
+            origLineNums,
+            matchIdx,
+            hunk.ops,
+            adjustAddedLine
+        );
         docLines.splice(matchIdx, hunk.oldLines.length, ...replacement.texts);
         origLineNums.splice(matchIdx, hunk.oldLines.length, ...replacement.origNums);
         cursor = matchIdx + replacement.texts.length;
@@ -719,7 +914,8 @@ function applyHunks(
         edits: computeLineEdits(docLines, origLineNums, originalLines.length),
         applied,
         total: hunks.length,
-        failedHeaders
+        failedHeaders,
+        fallbackNotes
     };
 }
 
@@ -927,6 +1123,21 @@ export function activate(context: vscode.ExtensionContext) {
             output.show(true);
         }
 
+        if (result.fallbackNotes.length > 0) {
+            output.appendLine(
+                `[${new Date().toLocaleTimeString()}] Fallback matches in ${doc.fileName}:`
+            );
+            for (const note of result.fallbackNotes) {
+                const indentDetail =
+                    note.indentStatus === 'adjusted'
+                        ? '; adjusted added-line indentation'
+                        : note.indentStatus === 'unadjusted'
+                          ? '; indentation differed (check added lines)'
+                          : '';
+                output.appendLine(`  - ${note.header} (matched via ${note.matchKind}${indentDetail})`);
+            }
+        }
+
         if (result.applied === 0) {
             vscode.window.showErrorMessage(
                 `Couldn't match any hunks (0 of ${result.total}). Check the LLM Diff Applier output for details.`
@@ -975,13 +1186,36 @@ export function activate(context: vscode.ExtensionContext) {
         await vscode.commands.executeCommand('vscode.diff', originalUri, doc.uri, title);
         updateActiveDiffContext();
 
+        const unadjustedIndentCount = result.fallbackNotes.filter(
+            (n) => n.indentStatus === 'unadjusted'
+        ).length;
+        const adjustedIndentCount = result.fallbackNotes.filter(
+            (n) => n.indentStatus === 'adjusted'
+        ).length;
+
         if (result.failedHeaders.length > 0) {
             vscode.window.showWarningMessage(
                 `Applied ${result.applied} of ${result.total} hunks (${result.failedHeaders.length} unmatched; see Output for details).`
             );
+        } else if (unadjustedIndentCount > 0) {
+            vscode.window.showWarningMessage(
+                `Applied ${result.applied} of ${result.total} hunks, but ${unadjustedIndentCount} matched with inconsistent indentation—review added lines carefully (see Output for details).`
+            );
         } else if (selection.multiFile && selection.matchedFilePath) {
+            const extra =
+                result.fallbackNotes.length > 0
+                    ? ` ${result.fallbackNotes.length} used fallback matching (see Output).`
+                    : '';
             vscode.window.showInformationMessage(
-                `Multi-file diff detected: applied only hunks for ${selection.matchedFilePath} (skipped ${selection.skippedFileCount} other file(s)).`
+                `Multi-file diff detected: applied only hunks for ${selection.matchedFilePath} (skipped ${selection.skippedFileCount} other file(s)).${extra}`
+            );
+        } else if (adjustedIndentCount > 0) {
+            vscode.window.showInformationMessage(
+                `Applied ${result.applied} of ${result.total} hunks (adjusted added-line indentation on ${adjustedIndentCount} hunk(s); see Output for details).`
+            );
+        } else if (result.fallbackNotes.length > 0) {
+            vscode.window.showInformationMessage(
+                `Applied ${result.applied} of ${result.total} hunks (${result.fallbackNotes.length} matched via whitespace/similarity fallback; see Output for details).`
             );
         }
     };
