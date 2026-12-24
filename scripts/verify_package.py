@@ -18,6 +18,7 @@ REQUIRED_FILES = {
     "extension.vsixmanifest",
     "extension/package.json",
     "extension/readme.md",
+    "extension/changelog.md",
     "extension/LICENSE.txt",
     "extension/icon.png",
     "extension/out/extension.js",
