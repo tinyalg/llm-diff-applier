@@ -21,10 +21,12 @@ REQUIRED_FILES = {
     "extension/LICENSE.txt",
     "extension/icon.png",
     "extension/out/extension.js",
+    "extension/out/diffEngine.js",
 }
 
 OPTIONAL_FILES = {
     "extension/out/extension.js.map",
+    "extension/out/diffEngine.js.map",
 }
 
 ALLOWED_FILES = REQUIRED_FILES | OPTIONAL_FILES

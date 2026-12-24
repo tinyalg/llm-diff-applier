@@ -73,7 +73,9 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "compile-tests": "tsc -p tsconfig.test.json",
+    "test": "npm run compile-tests && node --test out-test/test/diffEngine.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

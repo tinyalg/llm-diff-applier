@@ -4,7 +4,10 @@ scripts/**
 src/**
 node_modules/**
 images/**
+out-test/**
+test/**
 .gitignore
 tsconfig.json
 *.tsbuildinfo
 *.vsix
+tsconfig.test.json
