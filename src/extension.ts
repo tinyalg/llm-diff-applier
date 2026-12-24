@@ -32,8 +32,14 @@ interface Hunk {
     oldLines: string[];
 }
 
+interface LineEdit {
+    startLine: number;
+    deleteCount: number;
+    insertLines: string[];
+}
+
 interface PatchResult {
-    patchedText: string;
+    edits: LineEdit[];
     applied: number;
     total: number;
     failedHeaders: string[];
@@ -343,30 +349,83 @@ function findHunkByContextSimilarity(
     return { index: -1, ambiguous: false };
 }
 
-function buildReplacementLines(docLines: string[], matchIdx: number, ops: DiffOp[]): string[] {
-    const replacement: string[] = [];
+function buildReplacementLines(
+    docLines: string[],
+    origLineNums: (number | null)[],
+    matchIdx: number,
+    ops: DiffOp[]
+): { texts: string[]; origNums: (number | null)[] } {
+    const texts: string[] = [];
+    const origNums: (number | null)[] = [];
     let oldOffset = 0;
     for (const op of ops) {
         if (op.kind === 'ctx') {
-            replacement.push(docLines[matchIdx + oldOffset]);
+            texts.push(docLines[matchIdx + oldOffset]);
+            origNums.push(origLineNums[matchIdx + oldOffset]);
             oldOffset++;
         } else if (op.kind === 'del') {
             oldOffset++;
         } else {
-            replacement.push(op.text);
+            texts.push(op.text);
+            origNums.push(null);
         }
     }
-    return replacement;
+    return { texts, origNums };
+}
+
+function computeLineEdits(
+    docLines: string[],
+    origLineNums: (number | null)[],
+    originalLineCount: number
+): LineEdit[] {
+    const edits: LineEdit[] = [];
+    let expectedOrig = 0;
+    let i = 0;
+
+    while (i < docLines.length) {
+        if (origLineNums[i] === expectedOrig) {
+            expectedOrig++;
+            i++;
+            continue;
+        }
+
+        const insertLines: string[] = [];
+        while (i < docLines.length && origLineNums[i] === null) {
+            insertLines.push(docLines[i]);
+            i++;
+        }
+
+        const nextOrig = i < docLines.length ? (origLineNums[i] as number) : originalLineCount;
+        const deleteCount = nextOrig - expectedOrig;
+        if (deleteCount > 0 || insertLines.length > 0) {
+            edits.push({
+                startLine: expectedOrig,
+                deleteCount,
+                insertLines
+            });
+        }
+        expectedOrig = nextOrig;
+    }
+
+    if (expectedOrig < originalLineCount) {
+        edits.push({
+            startLine: expectedOrig,
+            deleteCount: originalLineCount - expectedOrig,
+            insertLines: []
+        });
+    }
+
+    return edits;
 }
 
 function applyHunks(
-    originalText: string,
-    eol: string,
+    originalLines: string[],
     hunks: Hunk[],
     enableContextSimilarity: boolean,
     similarityFn: LineSimilarityFn = diceSimilarity
 ): PatchResult {
-    const docLines = originalText.split(/\r?\n/);
+    const docLines = [...originalLines];
+    const origLineNums: (number | null)[] = originalLines.map((_, idx) => idx);
     let cursor = 0;
     let applied = 0;
     const failedHeaders: string[] = [];
@@ -402,18 +461,111 @@ function applyHunks(
             continue;
         }
 
-        const replacement = buildReplacementLines(docLines, matchIdx, hunk.ops);
-        docLines.splice(matchIdx, hunk.oldLines.length, ...replacement);
-        cursor = matchIdx + replacement.length;
+        const replacement = buildReplacementLines(docLines, origLineNums, matchIdx, hunk.ops);
+        docLines.splice(matchIdx, hunk.oldLines.length, ...replacement.texts);
+        origLineNums.splice(matchIdx, hunk.oldLines.length, ...replacement.origNums);
+        cursor = matchIdx + replacement.texts.length;
         applied++;
     }
 
     return {
-        patchedText: docLines.join(eol),
+        edits: computeLineEdits(docLines, origLineNums, originalLines.length),
         applied,
         total: hunks.length,
         failedHeaders
     };
+}
+
+function normalizeEditsForDocument(doc: vscode.TextDocument, rawEdits: LineEdit[]): LineEdit[] {
+    const edits = rawEdits.map((e) => ({ ...e, insertLines: [...e.insertLines] }));
+    if (edits.length < 2) {
+        return edits;
+    }
+
+    const last = edits[edits.length - 1];
+    const prev = edits[edits.length - 2];
+
+    const isTrailingPureDelete =
+        last.insertLines.length === 0 &&
+        last.deleteCount > 0 &&
+        last.startLine > 0 &&
+        last.startLine + last.deleteCount === doc.lineCount;
+
+    if (isTrailingPureDelete && prev.startLine + prev.deleteCount === last.startLine - 1) {
+        const bridgeLine = last.startLine - 1;
+        prev.deleteCount += 1 + last.deleteCount;
+        prev.insertLines.push(doc.lineAt(bridgeLine).text);
+        edits.pop();
+        return edits;
+    }
+
+    const isTrailingPureInsert =
+        last.deleteCount === 0 &&
+        last.insertLines.length > 0 &&
+        last.startLine === doc.lineCount &&
+        doc.lineCount > 0;
+
+    if (isTrailingPureInsert && prev.startLine + prev.deleteCount === doc.lineCount - 1) {
+        const lastLine = doc.lineCount - 1;
+        prev.deleteCount += 1;
+        prev.insertLines.push(doc.lineAt(lastLine).text, ...last.insertLines);
+        edits.pop();
+    }
+
+    return edits;
+}
+
+function applyLineEdits(
+    editBuilder: vscode.TextEditorEdit,
+    doc: vscode.TextDocument,
+    rawEdits: LineEdit[],
+    eol: string
+): void {
+    const edits = normalizeEditsForDocument(doc, rawEdits);
+
+    for (const edit of edits) {
+        if (edit.deleteCount > 0 && edit.insertLines.length > 0) {
+            const endLine = edit.startLine + edit.deleteCount - 1;
+            const range = new vscode.Range(
+                edit.startLine,
+                0,
+                endLine,
+                doc.lineAt(endLine).text.length
+            );
+            editBuilder.replace(range, edit.insertLines.join(eol));
+        } else if (edit.deleteCount > 0) {
+            const endLine = edit.startLine + edit.deleteCount - 1;
+            if (endLine < doc.lineCount - 1) {
+                const range = new vscode.Range(edit.startLine, 0, endLine + 1, 0);
+                editBuilder.delete(range);
+            } else if (edit.startLine > 0) {
+                const prevLine = edit.startLine - 1;
+                const range = new vscode.Range(
+                    prevLine,
+                    doc.lineAt(prevLine).text.length,
+                    endLine,
+                    doc.lineAt(endLine).text.length
+                );
+                editBuilder.delete(range);
+            } else {
+                const range = new vscode.Range(0, 0, endLine, doc.lineAt(endLine).text.length);
+                editBuilder.delete(range);
+            }
+        } else if (edit.insertLines.length > 0) {
+            if (edit.startLine < doc.lineCount) {
+                editBuilder.insert(
+                    new vscode.Position(edit.startLine, 0),
+                    edit.insertLines.join(eol) + eol
+                );
+            } else {
+                const lastLine = doc.lineCount - 1;
+                editBuilder.insert(
+                    new vscode.Position(lastLine, doc.lineAt(lastLine).text.length),
+                    eol + edit.insertLines.join(eol)
+                );
+            }
+        }
+    }
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -492,11 +644,12 @@ export function activate(context: vscode.ExtensionContext) {
 
         const doc = editor.document;
         const originalText = doc.getText();
+        const originalLines = Array.from({ length: doc.lineCount }, (_, i) => doc.lineAt(i).text);
         const eol = doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
         const enableContextSimilarity = vscode.workspace
             .getConfiguration('llmDiff', doc.uri)
             .get<boolean>('enableContextSimilarityMatch', true);
-        const result = applyHunks(originalText, eol, hunks, enableContextSimilarity);
+        const result = applyHunks(originalLines, hunks, enableContextSimilarity);
 
         if (result.failedHeaders.length > 0) {
             output.appendLine(`[${new Date().toLocaleTimeString()}] Unmatched hunks in ${doc.fileName}:`);
@@ -537,14 +690,13 @@ export function activate(context: vscode.ExtensionContext) {
             isSaved: false
         });
 
-        // Apply the patched text to the unsaved editor buffer in the right pane.
-        const fullRange = new vscode.Range(
-            doc.positionAt(0),
-            doc.positionAt(originalText.length)
-        );
-        const edited = await editor.edit((editBuilder) => {
-            editBuilder.replace(fullRange, result.patchedText);
-        });
+        // Apply only the changed line ranges to preserve editor state and untouched EOLs.
+        const edited =
+            result.edits.length === 0
+                ? true
+                : await editor.edit((editBuilder) => {
+                      applyLineEdits(editBuilder, doc, result.edits, eol);
+                  });
         if (!edited) {
             sessions.delete(originalUri.toString());
             vscode.window.showErrorMessage("Couldn't update the active editor buffer.");
