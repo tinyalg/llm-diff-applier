@@ -32,6 +32,20 @@ interface Hunk {
     oldLines: string[];
 }
 
+interface FileDiffSection {
+    filePath: string | null;
+    hunks: Hunk[];
+}
+
+interface HunkSelectionResult {
+    hunks: Hunk[];
+    multiFile: boolean;
+    matchedFilePath?: string;
+    skippedFileCount: number;
+    errorMessage?: string;
+    detectedFiles?: string[];
+}
+
 interface LineEdit {
     startLine: number;
     deleteCount: number;
@@ -115,14 +129,53 @@ function isFileHeaderPair(lines: string[], idx: number, inHunk: boolean): boolea
     );
 }
 
-/**
- * Parses unified-style LLM diffs into hunks, ignoring @@ line numbers
- * and splitting on standalone "..." lines that LLMs often insert.
- */
-function parseLlmDiff(raw: string): Hunk[] {
-    const lines = stripOuterCodeFence(raw);
-    const hunks: Hunk[] = [];
+function normalizeDiffPath(rawPath: string): string | null {
+    let p = rawPath.trim();
+    const tabIdx = p.indexOf('\t');
+    if (tabIdx !== -1) {
+        p = p.slice(0, tabIdx).trim();
+    }
+    if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) {
+        p = p.slice(1, -1);
+    }
+    if (!p || p === '/dev/null') {
+        return null;
+    }
+    p = p.replace(/\\/g, '/');
+    if (p.startsWith('a/') || p.startsWith('b/')) {
+        p = p.slice(2);
+    }
+    while (p.startsWith('./')) {
+        p = p.slice(2);
+    }
+    return p || null;
+}
 
+function parseDiffGitPath(line: string): string | null {
+    const rest = line.slice('diff --git '.length).trim();
+    const quotedMatch = rest.match(/^"[^"]*"\s+"([^"]*)"$/);
+    if (quotedMatch) {
+        return normalizeDiffPath(quotedMatch[1]);
+    }
+    const bIdx = rest.lastIndexOf(' b/');
+    if (bIdx !== -1) {
+        return normalizeDiffPath(rest.slice(bIdx + 1));
+    }
+    const parts = rest.split(/\s+/);
+    return parts.length >= 2 ? normalizeDiffPath(parts[parts.length - 1]) : null;
+}
+
+/**
+ * Parses unified-style LLM diffs into per-file sections and hunks, ignoring
+ * @@ line numbers and splitting on standalone "..." lines that LLMs often insert.
+ */
+function parseLlmDiff(raw: string): FileDiffSection[] {
+    const lines = stripOuterCodeFence(raw);
+    const sections: FileDiffSection[] = [];
+
+    let currentSectionPath: string | null = null;
+    let currentSectionHunks: Hunk[] = [];
+    let expectingFileHeaderPair = false;
     let currentHeader: string | null = null;
     let currentOps: DiffOp[] = [];
     let subIndex = 0;
@@ -149,27 +202,54 @@ function parseLlmDiff(raw: string): Hunk[] {
                     oldLines.push(op.text);
                 }
             }
-            hunks.push({ header: currentHeader, ops, oldLines });
+            currentSectionHunks.push({ header: currentHeader, ops, oldLines });
         }
         currentHeader = null;
         currentOps = [];
     };
 
+    const flushSection = () => {
+        flush();
+        if (currentSectionHunks.length > 0) {
+            sections.push({
+                filePath: currentSectionPath,
+                hunks: currentSectionHunks
+            });
+        }
+        currentSectionPath = null;
+        currentSectionHunks = [];
+        expectingFileHeaderPair = false;
+        baseHeader = 'Hunk 1';
+        subIndex = 0;
+    };
+
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (line.startsWith('diff --git ')) {
-            flush();
+            flushSection();
+            currentSectionPath = parseDiffGitPath(line);
+            expectingFileHeaderPair = true;
             continue;
         }
 
         if (isFileHeaderPair(lines, i, currentHeader !== null)) {
-            flush();
+            const oldPath = normalizeDiffPath(lines[i].slice(4));
+            const newPath = normalizeDiffPath(lines[i + 1].slice(4));
+            const headerPath = newPath ?? oldPath;
+            if (expectingFileHeaderPair && currentSectionHunks.length === 0 && currentHeader === null) {
+                currentSectionPath = headerPath ?? currentSectionPath;
+                expectingFileHeaderPair = false;
+            } else {
+                flushSection();
+                currentSectionPath = headerPath;
+            }
             i++;
             continue;
         }
 
         if (line.startsWith('@@')) {
             flush();
+            expectingFileHeaderPair = false;
             baseHeader = line.trim();
             subIndex = 0;
             currentHeader = baseHeader;
@@ -178,6 +258,7 @@ function parseLlmDiff(raw: string): Hunk[] {
 
         if (line === '...') {
             flush();
+            expectingFileHeaderPair = false;
             subIndex++;
             currentHeader = `${baseHeader} (part ${subIndex + 1})`;
             continue;
@@ -190,6 +271,7 @@ function parseLlmDiff(raw: string): Hunk[] {
         if (!currentHeader) {
             if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
                 currentHeader = baseHeader;
+                expectingFileHeaderPair = false;
             } else {
                 continue;
             }
@@ -208,8 +290,117 @@ function parseLlmDiff(raw: string): Hunk[] {
         }
     }
 
-    flush();
-    return hunks;
+    flushSection();
+    return sections;
+}
+
+function pathMatchScore(activeFilePath: string, candidatePath: string): number {
+    const normalize = (p: string): string[] => {
+        const unified = p.replace(/\\/g, '/');
+        const cased = process.platform === 'win32' ? unified.toLowerCase() : unified;
+        return cased.split('/').filter((seg) => seg.length > 0);
+    };
+
+    const activeSegs = normalize(activeFilePath);
+    const candSegs = normalize(candidatePath);
+    if (candSegs.length === 0 || candSegs.length > activeSegs.length) {
+        return 0;
+    }
+
+    const offset = activeSegs.length - candSegs.length;
+    for (let i = 0; i < candSegs.length; i++) {
+        if (activeSegs[offset + i] !== candSegs[i]) {
+            return 0;
+        }
+    }
+    return candSegs.length;
+}
+
+function selectHunksForDocument(
+    sections: FileDiffSection[],
+    doc: vscode.TextDocument
+): HunkSelectionResult {
+    if (sections.length === 0) {
+        return { hunks: [], multiFile: false, skippedFileCount: 0 };
+    }
+
+    const keyForPath = (p: string): string =>
+        process.platform === 'win32' ? p.toLowerCase() : p;
+    const namedGroups = new Map<string, { displayPath: string; hunks: Hunk[] }>();
+    const unnamedHunks: Hunk[] = [];
+
+    for (const section of sections) {
+        if (!section.filePath) {
+            unnamedHunks.push(...section.hunks);
+            continue;
+        }
+        const key = keyForPath(section.filePath);
+        const existing = namedGroups.get(key);
+        if (existing) {
+            existing.hunks.push(...section.hunks);
+        } else {
+            namedGroups.set(key, {
+                displayPath: section.filePath,
+                hunks: [...section.hunks]
+            });
+        }
+    }
+
+    if (namedGroups.size === 0) {
+        return { hunks: unnamedHunks, multiFile: false, skippedFileCount: 0 };
+    }
+    if (namedGroups.size === 1 && unnamedHunks.length === 0) {
+        const onlyGroup = namedGroups.values().next().value!;
+        return { hunks: onlyGroup.hunks, multiFile: false, skippedFileCount: 0 };
+    }
+
+    const detectedFiles = Array.from(namedGroups.values(), (g) => g.displayPath);
+    if (unnamedHunks.length > 0) {
+        detectedFiles.push('(unnamed file)');
+    }
+
+    if (doc.isUntitled) {
+        return {
+            hunks: [],
+            multiFile: true,
+            skippedFileCount: detectedFiles.length,
+            detectedFiles,
+            errorMessage:
+                'The clipboard contains a multi-file diff, which cannot be matched to an untitled editor. Open the target file or copy a single-file diff.'
+        };
+    }
+
+    let bestScore = 0;
+    let bestGroups: { displayPath: string; hunks: Hunk[] }[] = [];
+    for (const group of namedGroups.values()) {
+        const score = pathMatchScore(doc.fileName, group.displayPath);
+        if (score > bestScore) {
+            bestScore = score;
+            bestGroups = [group];
+        } else if (score > 0 && score === bestScore) {
+            bestGroups.push(group);
+        }
+    }
+
+    if (bestScore === 0 || bestGroups.length !== 1) {
+        return {
+            hunks: [],
+            multiFile: true,
+            skippedFileCount: detectedFiles.length,
+            detectedFiles,
+            errorMessage: `The clipboard contains diffs for multiple files (${detectedFiles.join(', ')}), and none unambiguously matches ${path.basename(doc.fileName)}.`
+        };
+    }
+
+    const matched = bestGroups[0];
+    const skippedFileCount = namedGroups.size - 1 + (unnamedHunks.length > 0 ? 1 : 0);
+    return {
+        hunks: matched.hunks,
+        multiFile: true,
+        matchedFilePath: matched.displayPath,
+        skippedFileCount,
+        detectedFiles
+    };
 }
 
 function findHunkIndex(
@@ -692,13 +883,28 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
 
-        const hunks = parseLlmDiff(clipText);
+        const doc = editor.document;
+        const sections = parseLlmDiff(clipText);
+        const selection = selectHunksForDocument(sections, doc);
+        if (selection.errorMessage) {
+            if (selection.detectedFiles && selection.detectedFiles.length > 0) {
+                output.appendLine(
+                    `[${new Date().toLocaleTimeString()}] Multi-file diff did not match ${doc.fileName}:`
+                );
+                for (const filePath of selection.detectedFiles) {
+                    output.appendLine(`  - ${filePath}`);
+                }
+                output.show(true);
+            }
+            vscode.window.showErrorMessage(selection.errorMessage);
+            return;
+        }
+        const hunks = selection.hunks;
         if (hunks.length === 0) {
             vscode.window.showErrorMessage("The clipboard doesn't contain any valid diff hunks.");
             return;
         }
 
-        const doc = editor.document;
         const originalText = doc.getText();
         const originalLines = Array.from({ length: doc.lineCount }, (_, i) => doc.lineAt(i).text);
         const eol = doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
@@ -706,6 +912,12 @@ export function activate(context: vscode.ExtensionContext) {
             .getConfiguration('llmDiff', doc.uri)
             .get<boolean>('enableContextSimilarityMatch', true);
         const result = applyHunks(originalLines, hunks, enableContextSimilarity);
+
+        if (selection.multiFile && selection.matchedFilePath) {
+            output.appendLine(
+                `[${new Date().toLocaleTimeString()}] Multi-file diff detected: applied only ${selection.matchedFilePath} (skipped ${selection.skippedFileCount} other file(s)).`
+            );
+        }
 
         if (result.failedHeaders.length > 0) {
             output.appendLine(`[${new Date().toLocaleTimeString()}] Unmatched hunks in ${doc.fileName}:`);
@@ -766,6 +978,10 @@ export function activate(context: vscode.ExtensionContext) {
         if (result.failedHeaders.length > 0) {
             vscode.window.showWarningMessage(
                 `Applied ${result.applied} of ${result.total} hunks (${result.failedHeaders.length} unmatched; see Output for details).`
+            );
+        } else if (selection.multiFile && selection.matchedFilePath) {
+            vscode.window.showInformationMessage(
+                `Multi-file diff detected: applied only hunks for ${selection.matchedFilePath} (skipped ${selection.skippedFileCount} other file(s)).`
             );
         }
     };
