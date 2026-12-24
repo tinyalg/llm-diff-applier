@@ -16,8 +16,9 @@ LLMs routinely output loose, unified-style diffs that break strict patch parsers
 - Standalone `...` lines inserted mid-hunk to skip unchanged code
 - Blank context lines with leading spaces stripped by browser chat UIs
 - Outer Markdown code fences (```` ```diff ````) copied along with the block
+- Minor whitespace differences or slight edits in surrounding context lines
 
-**LLM Diff Applier** intentionally accepts these quirks. It ignores `@@` line numbers, locates each change by its surrounding lines, and hands review off to the built-in VS Code Diff view.
+**LLM Diff Applier** intentionally accepts these quirks. It ignores `@@` line numbers, locates each change by its surrounding lines (preserving your local context lines as-is), and hands review off to the built-in VS Code Diff view.
 
 ## Quick start
 
@@ -52,7 +53,7 @@ LLMs routinely output loose, unified-style diffs that break strict patch parsers
 
 ## Tips for reliable diffs
 
-Capable coding or reasoning models generally produce the cleanest diffs. Smaller models sometimes paraphrase or re-indent surrounding lines, which can prevent context matching. For more consistent results:
+Capable coding or reasoning models generally produce the cleanest diffs. Although minor edits and indentation shifts in surrounding lines are tolerated, heavy rewriting or altered deleted (`-`) lines can still prevent matching. For more consistent results:
 
 - Ask for a unified `diff` code block with two or three unchanged context lines before and after each edit.
 - Tell the model to copy surrounding lines verbatim without summarizing or changing indentation.
@@ -64,11 +65,17 @@ Capable coding or reasoning models generally produce the cleanest diffs. Smaller
 | **LLM Diff: Apply and Review from Clipboard** | **Command+Option+V** (macOS)<br>**Ctrl+Alt+V** (Windows and Linux) | Applies diff hunks from the clipboard to the active editor and opens the Diff view. |
 | **Discard All LLM Changes and Close** | Editor title bar (`↺`) | Restores the pre-patch state, clears the dirty indicator if the file was previously saved, and closes the Diff tab. |
 
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `llmDiff.enableContextSimilarityMatch` | `true` | Falls back to matching surrounding context lines by string similarity when any deleted (`-`) lines match and the target location is unambiguous. Disable for whitespace-only context matching. |
+
 ## What this extension doesn't do
 
 - **No LLM or API integration:** Makes zero network calls and collects no telemetry. Everything runs offline using the contents of the clipboard.
 - **No silent file changes:** Keeps changes in an unsaved editor buffer until you save the file.
-- **No patching across multiple files:** Patches only the active file in your editor so behavior stays predictable.
+- **No patching across multiple files:** Patches only the active file in your editor so behavior stays predictable. If you copy a multi-file diff, other files are ignored and only the section matching the active file is applied.
 
 ## License
 
