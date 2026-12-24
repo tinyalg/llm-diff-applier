@@ -1,6 +1,6 @@
 # LLM Diff Applier
 
-Ask any web-chat LLM (such as ChatGPT, Claude, or Gemini) for only the changes as a `diff`, press one shortcut, and review the result in the Visual Studio Code (VS Code) Diff view.
+Ask any web-chat LLM (such as ChatGPT, Claude, or Gemini) for only the changes as a `diff`, press one keyboard shortcut, and review the result in the Visual Studio Code (VS Code) Diff view.
 
 No waiting for slow full-file rewrites, no hunting for where snippets go, and no API keys or sidebar clutter—just your clipboard and an unsaved buffer.
 
@@ -22,7 +22,7 @@ LLMs routinely output loose, unified-style diffs that break strict patch parsers
 
 ## Quick start
 
-1. Ask your LLM for a diff (for example, add `"Output only the changes as a unified diff with 3 unchanged context lines."`), then copy a `diff` block from your LLM chat like this:
+1. Ask your LLM for a diff (for example, add "Output only the changes as a unified diff with three unchanged context lines."), then copy a `diff` block from your LLM chat like this:
    ```diff
    @@ clamp @@
     export function clamp(value: number, min: number, max: number): number {
@@ -42,7 +42,7 @@ LLMs routinely output loose, unified-style diffs that break strict patch parsers
    +    return `${kib.toFixed(2)} KiB`;
     }
    ```
-2. Open the target file in VS Code (`example.ts` in the screenshot above) and press **Command+Option+V** on macOS (**Ctrl+Alt+V** on Windows and Linux), or run **LLM Diff: Apply and Review from Clipboard** from the Command Palette.
+2. Open the file you want to patch in VS Code (`example.ts` in the preceding screenshot) and press **Command+Option+V** on macOS (**Ctrl+Alt+V** on Windows and Linux), or run **LLM Diff: Apply and Review from Clipboard** from the Command Palette.
 3. Review the changes in the side-by-side Diff view:
    - **Left pane:** Read-only snapshot of your file before patching.
    - **Right pane:** Your file with hunks applied as unsaved changes.
@@ -69,7 +69,7 @@ Capable coding or reasoning models generally produce the cleanest diffs. Althoug
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `llmDiff.enableContextSimilarityMatch` | `true` | Falls back to matching surrounding context lines by string similarity when any deleted (`-`) lines match and the target location is unambiguous. Disable for whitespace-only context matching. |
+| `llmDiff.enableContextSimilarityMatch` | `true` | Falls back to matching surrounding context lines by string similarity when any deleted (`-`) lines match and the match location is unambiguous. Turn off (`false`) for whitespace-only context matching. |
 
 ## What this extension doesn't do
 
